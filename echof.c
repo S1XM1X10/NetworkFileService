@@ -16,6 +16,15 @@
 
 volatile sig_atomic_t active = 1;
 
+/**
+ * @brief Signal handler that requests graceful server shutdown.
+ *
+ * Sets the global volatile sig_atomic_t flag `active` to 0 so the accept
+ * loop terminates when SIGINT or SIGTERM is received.
+ *
+ * @param[in] signum Signal number delivered to the process (unused).
+ * @return None.
+ */
 void
 handler (int signum)
 {
@@ -24,12 +33,30 @@ handler (int signum)
 
 volatile sig_atomic_t should_reap = 0;
 
+/**
+ * @brief Signal handler for SIGCHLD that flags terminated child processes for reaping.
+ *
+ * Sets the global `should_reap` flag to 1 so the parent process can safely
+ * reap zombie child processes via waitpid() in the main loop.
+ *
+ * @param[in] signum Signal number delivered to the process (unused).
+ * @return None.
+ */
 void
 child_handler (int signum)
 {
     should_reap = 1;
 }
 
+/**
+ * @brief Installs signal handlers for SIGINT, SIGTERM, and SIGCHLD.
+ *
+ * Registers handler() for SIGINT and SIGTERM (masking both during handler
+ * execution) and child_handler() for SIGCHLD. Uses sa_flags = 0 so signals
+ * interrupt accept() for child reaping or graceful shutdown.
+ *
+ * @return None.
+ */
 void 
 install_handlers ()
 {
@@ -53,6 +80,19 @@ install_handlers ()
 #define BUFSIZE 256
 #define HOSTSIZE 100
 #define PORTSIZE 10
+/**
+ * @brief Child process handler that case-swaps and echoes client data.
+ *
+ * Resolves the client's numeric host and port via getnameinfo(), then loops
+ * reading up to BUFSIZE bytes from sock. Swaps uppercase/lowercase ASCII
+ * letters in the buffer, sleeps 1 second to simulate work, and writes the
+ * transformed bytes back to the client. Closes sock before returning.
+ *
+ * @param[in] sock    Connected client socket file descriptor (closed on return).
+ * @param[in] rem     Pointer to the remote client's socket address structure.
+ * @param[in] rem_len Size in bytes of the address structure pointed to by rem.
+ * @return None.
+ */
 void 
 worker (int sock, struct sockaddr *rem, socklen_t rem_len)
 {
@@ -96,6 +136,18 @@ worker (int sock, struct sockaddr *rem, socklen_t rem_len)
     close (sock);
 }
 
+/**
+ * @brief Entry point for a multi-process (forking) case-swapping TCP echo server.
+ *
+ * Installs signal handlers, opens a listening socket on argv[1] (or "15000"
+ * by default), and accepts connections. Forks a child process for each client
+ * (closing the listener in the child and running worker()) while the parent
+ * closes the client socket and reaps completed children using waitpid(WNOHANG).
+ *
+ * @param[in] argc Number of command-line arguments.
+ * @param[in] argv Array of argument strings; optional argv[1] specifies port/service.
+ * @return EXIT_SUCCESS after shutdown signal is received and listener is closed.
+ */
 int
 main (int argc, char **argv)
 {

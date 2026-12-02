@@ -7,6 +7,18 @@
 #include <string.h>
 #include "network.h"
 
+/**
+ * @brief Opens a TCP connection to a remote host and service/port.
+ *
+ * Resolves host and service via getaddrinfo() with AF_UNSPEC and SOCK_STREAM,
+ * then iterates through the resulting address list calling socket() and
+ * connect() until a connection succeeds. Frees the addrinfo list before
+ * returning and prints an error to stderr if lookup or connection fails.
+ *
+ * @param[in] host    Null-terminated hostname or IP address string.
+ * @param[in] service Null-terminated service name or port number string.
+ * @return Connected socket file descriptor on success, or -1 on failure.
+ */
 int connect_inet(char *host, char *service)
 {
     struct addrinfo hints, *info_list, *info;
@@ -45,6 +57,18 @@ int connect_inet(char *host, char *service)
     return sock;
 }
 
+/**
+ * @brief Creates, binds, and starts listening on a TCP server socket.
+ *
+ * Queries getaddrinfo() with AI_PASSIVE, AF_UNSPEC, and SOCK_STREAM for the
+ * given service/port, then tries each returned address until socket(), bind(),
+ * and listen() all succeed. Closes any partially opened sockets on failure,
+ * frees the addrinfo list, and prints errors to stderr if binding fails.
+ *
+ * @param[in] service    Null-terminated service name or port number string.
+ * @param[in] queue_size Backlog size for pending connections passed to listen().
+ * @return Listening socket file descriptor on success, or -1 on failure.
+ */
 int open_listener(char *service, int queue_size)
 {
     struct addrinfo hint, *info_list, *info;

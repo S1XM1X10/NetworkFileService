@@ -10,6 +10,18 @@
 
 #define BUFLEN 256
 
+/**
+ * @brief Entry point for a simple one-way TCP client that sends stdin to a server.
+ *
+ * Validates that host and service arguments are provided, connects to the
+ * remote endpoint using connect_inet(), and loops reading up to BUFLEN bytes
+ * from standard input and writing them to the socket until EOF or write error.
+ * Exits with EXIT_FAILURE if argument count is wrong or connection fails.
+ *
+ * @param[in] argc Number of command-line arguments (expects 3).
+ * @param[in] argv Array of argument strings: argv[1] is host, argv[2] is service/port.
+ * @return EXIT_SUCCESS after EOF or write loop terminates.
+ */
 int main(int argc, char **argv)
 {
     int sock, bytes, sent;
