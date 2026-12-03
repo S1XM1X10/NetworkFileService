@@ -3,10 +3,19 @@ CFLAGS = -g -std=c99 -Wall -fsanitize=address,undefined
 
 .PHONY: all clean
 
-all: send recv recvf sendrecv echof recvt echot
+all: nfsd send recv recvf sendrecv echof recvt echot
 
 clean:
-	rm -rf send recv recvf sendrecv echof echot recvt *.o
+	rm -rf nfsd send recv recvf sendrecv echof echot recvt *.o
+
+nfsd: nfsd.o arraylist.o networkt.o
+	$(CC) $(CFLAGS) -pthread $^ -o $@
+
+nfsd.o: nfsd.c network.h arraylist.h
+	$(CC) $(CFLAGS) -pthread -c $< -o $@
+
+arraylist.o: arraylist.c arraylist.h
+	$(CC) $(CFLAGS) -pthread -c $< -o $@
 
 send: send.o network.o
 	$(CC) $(CFLAGS) $^ -o $@
