@@ -713,6 +713,19 @@ network_request *parse_one_command(const char *buf, size_t buf_len, size_t *byte
     return req;
 }
 
+/**
+ * @brief Reliably transmits all requested bytes over a socket descriptor.
+ *
+ * Loops over `write()` until all `len` bytes from `buf` have been sent,
+ * automatically retrying if interrupted by a signal (`EINTR`). Aborts
+ * immediately if `write()` returns 0 or encounters a non-recoverable socket
+ * error (such as `EPIPE` or `ECONNRESET`).
+ *
+ * @param[in] sock Connected socket file descriptor to write to.
+ * @param[in] buf  Pointer to the buffer containing the bytes to send.
+ * @param[in] len  Total number of bytes to transmit from `buf`.
+ * @return 0 if all `len` bytes were written, or -1 on socket write failure.
+ */
 static int send_all_bytes(int socket, const void *buf, size_t len){
     const char *p = (const char *)buf;
     size_t sent = 0;
@@ -733,10 +746,30 @@ static int send_all_bytes(int socket, const void *buf, size_t len){
     return 0;
 }
 
+/**
+ * @brief Sends a protocol success acknowledgment (`OK|`) to the client.
+ *
+ * Transmits the fixed 3-byte `OK|` frame with no trailing newline via
+ * `send_all_bytes`.
+ *
+ * @param[in] sock Connected client socket descriptor.
+ * @return 0 on successful transmission, or -1 if writing to `sock` fails.
+ */
 static int send_ok(int socket){
     return send_all_bytes(socket, "OK|", 3);
 }
 
+/**
+ * @brief Sends a formatted two-digit protocol error response (`ER|<code>|`) to the client.
+ *
+ * Formats `code` as a zero-padded two-digit integer (`%02d`) inside the `ER|xx|`
+ * wire frame (e.g., `ER|01|`, `ER|11|`, `ER|14|`) with no trailing newline and
+ * transmits it via `send_all_bytes`.
+ *
+ * @param[in] sock Connected client socket descriptor.
+ * @param[in] code Numeric protocol error code to send (e.g., 1, 11, 12, 13, 14).
+ * @return 0 on successful transmission, or -1 if writing to `sock` fails.
+ */
 static int send_error(int socket, int errorCode){
     char message[16];
     int len = snprintf(message, sizeof(message), "ER|%02d|", errorCode);
@@ -746,6 +779,18 @@ static int send_error(int socket, int errorCode){
     return send_all_bytes(socket, message, (size_t)len);
 }
 
+/**
+ * @brief Sends a binary-safe protocol text payload (`TX|<len>|<body>|`) to the client.
+ *
+ * Formats and writes the `TX|<len>|` header, streams `len` raw bytes from `body`
+ * (preserving embedded null bytes and pipe characters), and appends the closing `|`
+ * delimiter with no trailing newline.
+ *
+ * @param[in] sock Connected client socket descriptor.
+ * @param[in] body Pointer to the payload bytes to transmit (may be `NULL` if `len` is 0).
+ * @param[in] len  Exact byte length of `body` to include in the frame header and payload.
+ * @return 0 on successful transmission, or -1 if formatting or writing to `sock` fails.
+ */
 static int send_text(int socket, const char *body, size_t bodyLen){
     char header[64];
     int headerLen = snprintf(header, sizeof(header), "TX|%zu|", bodyLen);
@@ -933,4 +978,164 @@ static int execute_command(int clientSocket, network_request *req, arraylist_t *
     }
 
     return send_error(clientSocket, 0);
+}
+
+/**
+ * @brief Thread worker routine that handles a single connected client session.
+ *
+ * Unpacks and frees the heap-allocated `client_arguments_t` context, initializes the
+ * client's per-session open-file list (`clientFiles`) and dynamic receive buffer, and
+ * reads incoming bytes from `client_socket` in a loop. Complete protocol frames are
+ * extracted via `parse_one_command` and dispatched to `execute_command`. If the client
+ * disconnects with trailing unparsed bytes, sends `ER|01|`. Upon exit (normal EOF,
+ * socket error, or memory allocation failure), closes all open files and releases all
+ * global locks held by this client via `client_cleanup_all`, frees the receive buffer,
+ * and closes `client_socket`.
+ *
+ * @param[in] arg Pointer to a heap-allocated `client_arguments_t` structure containing
+ *                `client_socket`, `table`, and `dir_fd` (ownership transferred to this thread).
+ * @return Always returns `NULL` upon thread termination.
+ */
+static void *client_thread(void *arg){
+    client_arguments_t *clientArgs = (client_arguments_t *) arg;
+    int clientSocket = clientArgs->client_socket;
+    global_file_table_t *table = clientArgs->table;
+    int dirFd = clientArgs->dir_fd;
+
+    arraylist_t clientFiles;
+    if(al_init(&clientFiles, 8) < 0){
+        close(clientSocket);
+        return NULL;
+    }
+
+    size_t capacity = 1024;
+    size_t len = 0;
+    char *buf = malloc(capacity);
+    if(!buf){
+        al_destroy(&clientFiles);
+        close(clientSocket);
+        return NULL;
+    }
+
+    char textBuffer[1024];
+    int connectionIntact = 1;
+
+    while(connectionIntact){
+        ssize_t nread = read(clientSocket, textBuffer, sizeof(textBuffer));
+        if(nread < 0){
+            if(errno == EINTR){
+                continue;
+            }
+            break;
+        }
+
+        if(nread == 0){
+            if(len > 0){
+                send_error(clientSocket, 1);
+            }
+            break;
+        }
+
+        if(len + (size_t)nread > capacity){
+            while(len + (size_t)nread > capacity){
+                capacity *= 2;
+            }
+            char *tmp = realloc(buf, capacity);
+            if(!tmp){
+                send_error(clientSocket, 0);
+                break;
+            }
+            buf = tmp;
+        }
+
+        memcpy(buf + len, textBuffer, (size_t)nread);
+        len += (size_t)nread;
+
+        size_t consumed = 0;
+        network_request *req = NULL;
+
+        while((req = parse_one_command(buf, len, &consumed)) != NULL){
+            int executionResult = execute_command(clientSocket, req, &clientFiles, table, dirFd);
+            free_request(req);
+
+            memmove(buf, buf + consumed, len - consumed);
+            len -= consumed;
+
+            if(executionResult < 0){
+                connectionIntact = 0;
+                break;
+            }
+        }
+    }
+    client_cleanup_all(&clientFiles, table);
+    free(buf);
+    close(clientSocket);
+    return NULL;
+}
+
+int main(int argc, char **argv){
+    
+    if(argc != 3){
+        perror("argument count invalid");
+        return EXIT_FAILURE;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+
+    int dirFd = open(argv[2], O_RDONLY | O_DIRECTORY);
+    if(dirFd < 0){
+        perror("open directory unopened currently");
+        return EXIT_FAILURE;
+    }
+
+    global_file_table_t table;
+    if(global_table_init(&table) < 0){
+        fprintf(stderr, "Failed to initialize global file table\n");
+        close(dirFd);
+        return EXIT_FAILURE;
+    }
+
+    int listening = open_listener(argv[1], 128);
+    if(listening < 0){
+        
+        global_table_destroy(&table);
+        close(dirFd);
+        return EXIT_FAILURE;
+    }
+
+    while(1){
+        struct sockaddr_storage remoteAddress;
+        socklen_t addressLen = sizeof(remoteAddress);
+        int clientSocket = accept(listening, (struct sockaddr *)&remoteAddress, &addressLen);
+        if(clientSocket < 0){
+            if(errno == EINTR){
+                continue;
+            }
+            perror("accept issue");
+            continue;
+        }
+
+        client_arguments_t *clientArgs = malloc(sizeof(client_arguments_t));
+        if(!clientArgs){
+            close(clientSocket);
+            continue;
+        }
+        clientArgs->client_socket = clientSocket;
+        clientArgs->table = &table;
+        clientArgs->dir_fd = dirFd;
+
+        pthread_t threadID;
+        if(pthread_create(&threadID, NULL, client_thread, clientArgs) != 0){
+            perror("pthread creation issue");
+            free(clientArgs);
+            close(clientSocket);
+            continue;
+        }
+        pthread_detach(threadID);
+    }
+
+    close(listening);
+    global_table_destroy(&table);
+    close(dirFd);
+    return EXIT_SUCCESS;
 }
