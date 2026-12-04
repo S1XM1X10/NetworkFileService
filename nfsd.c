@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <netdb.h>
 #include <errno.h>
 #include <ctype.h>
@@ -16,6 +17,7 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <signal.h>
 
 
 typedef struct {
@@ -35,6 +37,13 @@ typedef struct {
     char mode;
     char *filename;
 } client_file_t;
+
+typedef struct {
+    int client_socket;
+    global_file_table_t *table;
+    int dir_fd;
+}client_arguments_t;
+
 
 typedef enum {
     CMD_LI,
@@ -702,4 +711,226 @@ network_request *parse_one_command(const char *buf, size_t buf_len, size_t *byte
     req->error_code = 1;
     *bytes_consumed = 3;
     return req;
+}
+
+static int send_all_bytes(int socket, const void *buf, size_t len){
+    const char *p = (const char *)buf;
+    size_t sent = 0;
+    while(sent < len){
+        ssize_t n = write(socket, p + sent, len - sent);
+        if(n < 0){
+            if(errno == EINTR){
+                continue;
+            }
+            return -1;
+        }
+        if(n == 0){
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+
+    return 0;
+}
+
+static int send_ok(int socket){
+    return send_all_bytes(socket, "OK|", 3);
+}
+
+static int send_error(int socket, int errorCode){
+    char message[16];
+    int len = snprintf(message, sizeof(message), "ER|%02d|", errorCode);
+    if(len < 0){
+        return -1;
+    }
+    return send_all_bytes(socket, message, (size_t)len);
+}
+
+static int send_text(int socket, const char *body, size_t bodyLen){
+    char header[64];
+    int headerLen = snprintf(header, sizeof(header), "TX|%zu|", bodyLen);
+    if(headerLen < 0){
+        return -1;
+    }
+
+    if(send_all_bytes(socket, header, (size_t)headerLen) < 0){
+        return -1;
+    }
+
+    if(bodyLen > 0 && send_all_bytes(socket, body, bodyLen) < 0){
+        return -1;
+    }
+
+    return send_all_bytes(socket, "|", 1);
+}
+
+/**
+ * @brief Executes a single parsed protocol command and sends the response to the client.
+ *
+ * Dispatches `req` according to `req->type` (`CMD_OP`, `CMD_CL`, `CMD_RE`, `CMD_WR`,
+ * `CMD_LI`, or `CMD_INVALID`), updating the client's open-file list (`clientFiles`)
+ * and the shared global file lock table (`table`) as needed, and writes the
+ * formatted protocol reply (`OK|`, `TX|<len>|<body>|`, or `ER|<code>|`) to
+ * `clientSocket`. Protocol-level errors (such as missing files, closed descriptors,
+ * mode mismatches, or lock conflicts) are transmitted as `ER|<code>|` responses
+ * rather than returning a failure status.
+ *
+ * @param[in]     clientSocket Connected client socket descriptor to write the response to.
+ * @param[in]     req          Pointer to the parsed `network_request` to execute.
+ * @param[in,out] clientFiles  Pointer to the client's `arraylist_t` of open `client_file_t *` entries.
+ * @param[in,out] table        Pointer to the shared mutex-protected global file table.
+ * @param[in]     dirFd        Open file descriptor for the server's root target directory.
+ * @return 0 on successful transmission of the protocol response (including `ER|<code>|`),
+ *         or -1 if writing to `clientSocket` fails (indicating client disconnect).
+ */
+static int execute_command(int clientSocket, network_request *req, arraylist_t *clientFiles, global_file_table_t *table, int dirFd){
+    switch(req->type){
+
+        case CMD_INVALID:
+            return send_error(clientSocket, req->error_code);
+
+        case CMD_OP: {
+            int error = 0;
+            if(client_open_file(clientFiles, table, dirFd, req->fd, req->filename, req->mode, &error) < 0){
+                return send_error(clientSocket, error);
+            }
+            return send_ok(clientSocket);
+        }
+
+        case CMD_CL: {
+            int error = 0;
+            if(client_close_file(clientFiles, table, req->fd, &error) < 0){
+                return send_error(clientSocket, error);
+            }
+            return send_ok(clientSocket);
+        }
+
+        case CMD_RE: {
+            client_file_t *cf = client_find_file(clientFiles, req->fd, NULL);
+            if(!cf || cf->mode != 'R'){
+                return send_error(clientSocket, 12);
+            }
+
+            if(req->byte_count == 0){
+                return send_text(clientSocket, "", 0);
+            }
+
+            char *readBuf = malloc(req->byte_count);
+            if(!readBuf){
+                return send_error(clientSocket, 0);
+            }
+
+            ssize_t nread;
+            do{
+                nread = read(cf->os_fd, readBuf, req->byte_count);
+            } while(nread < 0 && errno == EINTR);
+
+            if(nread < 0){
+                free(readBuf);
+                return send_error(clientSocket, 10);
+            }
+
+            int result = send_text(clientSocket, readBuf, (size_t)nread);
+            free(readBuf);
+            return result;
+        }
+
+        case CMD_WR: {
+            client_file_t *cf = client_find_file(clientFiles, req->fd, NULL);
+            if(!cf || cf->mode != 'W'){
+                return send_error(clientSocket, 12);
+            }
+
+            size_t totalWrittenBytes = 0;
+            while(totalWrittenBytes < req->byte_count){
+                ssize_t nwritten = write(cf->os_fd, req->bytes + totalWrittenBytes, req->byte_count - totalWrittenBytes);
+
+                if(nwritten < 0){
+                    if(errno == EINTR){
+                        continue;
+                    }
+                    return send_error(clientSocket, 10);
+                }
+                if(nwritten == 0){
+                    return send_error(clientSocket, 10);
+                }
+                totalWrittenBytes += (size_t)nwritten;
+            }
+            return send_ok(clientSocket);
+        }
+
+        case CMD_LI: {
+            int dupFd = dup(dirFd);
+            if(dupFd < 0){
+                return send_error(clientSocket, 10);
+            }
+
+            DIR *dir = fdopendir(dupFd);
+            if(!dir){
+                close(dupFd);
+                return send_error(clientSocket, 10);
+            }
+            rewinddir(dir);
+
+            size_t capacity = 256;
+            size_t len = 0;
+            char *body = malloc(capacity);
+            if(!body){
+                closedir(dir);
+                return send_error(clientSocket, 0);
+            }
+
+            struct dirent *ent;
+            errno = 0;
+
+            while((ent = readdir(dir)) != NULL){
+                if(strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0){
+                    continue;
+                }
+
+                struct stat st;
+                if(fstatat(dirFd, ent->d_name, &st, 0) < 0 || !S_ISREG(st.st_mode)){
+                    continue;
+                }
+
+                char status = global_get_status(table, ent->d_name);
+                size_t nameLen = strlen(ent->d_name);
+                size_t lineLen = nameLen + 3;
+
+                if(len + lineLen > capacity){
+                    while (len + lineLen > capacity){
+                        capacity *= 2;
+                    }
+
+                    char *temp = realloc(body, capacity);
+                    if(!temp){
+                        free(body);
+                        closedir(dir);
+                        return send_error(clientSocket, 0);
+                    }
+                    body = temp;
+                }
+
+                body[len++] = status;
+                body[len++] = ' ';
+                memcpy(body + len, ent->d_name, nameLen);
+                len += nameLen;
+                body[len++] = '\n';
+
+            }
+
+            if(errno != 0){
+                free(body);
+                closedir(dir);
+                return send_error(clientSocket, 10);
+            }
+
+            closedir(dir);
+            int result = send_text(clientSocket, body, len);
+            free(body);
+            return result;
+        }
+    }
+
+    return send_error(clientSocket, 0);
 }
