@@ -1001,6 +1001,7 @@ static void *client_thread(void *arg){
     int clientSocket = clientArgs->client_socket;
     global_file_table_t *table = clientArgs->table;
     int dirFd = clientArgs->dir_fd;
+    free(clientArgs);
 
     arraylist_t clientFiles;
     if(al_init(&clientFiles, 8) < 0){
