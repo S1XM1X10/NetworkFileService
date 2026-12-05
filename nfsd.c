@@ -65,16 +65,6 @@ typedef struct {
     int error_code;    
 } network_request;
 
-/**
- * @brief Initializes the shared global open-file table and its mutex.
- *
- * Allocates the underlying arraylist with an initial capacity of 16 entries
- * and initializes `table->lock`. Destroys the arraylist if mutex initialization
- * fails so no resources are leaked.
- *
- * @param[out] table Pointer to the `global_file_table_t` to initialize.
- * @return 0 on success, or -1 if arraylist or mutex initialization fails.
- */
 int global_table_init (global_file_table_t *table) {
     if (al_init(&table->entries, 16) == -1) return -1;
     if (pthread_mutex_init(&table->lock, NULL) != 0) {
@@ -85,16 +75,6 @@ int global_table_init (global_file_table_t *table) {
     return 0;
 }
 
-/**
- * @brief Destroys the shared global open-file table and frees remaining entries.
- *
- * Pops and frees any `global_file_t` entries still in `table->entries`, then
- * destroys both the arraylist and `table->lock`. Should only be called once
- * no worker threads are accessing `table`.
- *
- * @param[in,out] table Pointer to the `global_file_table_t` to destroy.
- * @return 0 on success, or -1 if destroying the arraylist or mutex fails.
- */
 int global_table_destroy (global_file_table_t *table) {
     while (al_length(&table->entries) > 0) {
         global_file_t *entry = al_pop(&table->entries);
@@ -107,16 +87,6 @@ int global_table_destroy (global_file_table_t *table) {
     return 0;
 }
 
-/**
- * @brief Finds the index of a filename in the global open-file table.
- *
- * Performs a linear scan of `table->entries` comparing `filename` with
- * `strcmp()`. Caller must hold `table->lock` before calling this function.
- *
- * @param[in] table    Pointer to the global file table (must be locked by caller).
- * @param[in] filename Null-terminated filename to search for.
- * @return Zero-based index of the matching entry, or -1 if not found.
- */
 static int find_global_index_locked(global_file_table_t *table, const char *filename) {
     unsigned len = al_length(&table->entries);
 
@@ -130,24 +100,6 @@ static int find_global_index_locked(global_file_table_t *table, const char *file
     return -1;
 }
 
-/**
- * @brief Atomically checks file locks, opens a file, and updates the global table.
- *
- * Acquires `table->lock`, verifies that opening `filename` in `mode` (`'R'` or
- * `'W'`) does not violate the single-writer/multiple-readers rules, and opens
- * the file inside `dir_fd` via `openat()` (creating/truncating when `mode == 'W'`).
- * Only updates `table->entries` after `openat()` succeeds so failed opens (such
- * as missing files) do not leave stale lock entries behind.
- *
- * @param[in,out] table     Pointer to the shared global file table.
- * @param[in]     dir_fd    Open file descriptor for the server's target directory.
- * @param[in]     filename  Null-terminated name of the file to open.
- * @param[in]     mode      Open mode (`'R'` for reading or `'W'` for writing).
- * @param[out]    out_os_fd Output pointer receiving the opened OS file descriptor on success.
- * @param[out]    out_err   Output pointer receiving a protocol error code (`0`, `1`, `10`,
- *                          `11`, `13`, or `14`) on failure.
- * @return 0 on success, or -1 on invalid mode, lock conflict, or system/allocation failure.
- */
 int global_try_open(global_file_table_t *table, int dir_fd, const char *filename, char mode, int *out_os_fd, int *out_err) {
     if (mode != 'W' && mode != 'R') {
         *out_err = 1;
@@ -234,18 +186,6 @@ int global_try_open(global_file_table_t *table, int dir_fd, const char *filename
     return 0;
 }
 
-/**
- * @brief Releases one reader or writer reference for a file in the global table.
- *
- * Acquires `table->lock`, locates `filename`, decrements `reader_count` (for
- * `'R'`) or clears `active_writer` (for `'W'`), and removes and frees the
- * entry if no readers or writers remain.
- *
- * @param[in,out] table    Pointer to the shared global file table.
- * @param[in]     filename Null-terminated name of the file being closed.
- * @param[in]     mode     Mode (`'R'` or `'W'`) under which the handle was opened.
- * @return None.
- */
 void global_close(global_file_table_t *table, const char *filename, char mode) {
     pthread_mutex_lock(&table->lock);
 
@@ -270,17 +210,6 @@ void global_close(global_file_table_t *table, const char *filename, char mode) {
     pthread_mutex_unlock(&table->lock);
 }
 
-/**
- * @brief Queries the current open status character for a file.
- *
- * Acquires `table->lock`, looks up `filename`, and reports whether it is
- * currently open for writing, open for reading, or closed. Used when building
- * responses to the `LI` command.
- *
- * @param[in,out] table    Pointer to the shared global file table.
- * @param[in]     filename Null-terminated name of the file to inspect.
- * @return `'w'` if open for writing, `'r'` if open for reading, or `'-'` if not open.
- */
 char global_get_status(global_file_table_t *table, const char *filename) {
     pthread_mutex_lock(&table->lock);
 
@@ -300,18 +229,6 @@ char global_get_status(global_file_table_t *table, const char *filename) {
     return status;
 }
 
-/**
- * @brief Looks up an open file entry in a client's descriptor list.
- *
- * Scans `cfiles` for an entry whose `client_fd` matches the requested
- * descriptor number, optionally writing its arraylist index to `*out_index`.
- *
- * @param[in]  cfiles    Pointer to the client's `arraylist_t` of `client_file_t *` entries.
- * @param[in]  client_fd Client-chosen file descriptor number to locate.
- * @param[out] out_index Optional output pointer receiving the entry's index in `cfiles`
- *                       when found (may be NULL).
- * @return Pointer to the matching `client_file_t`, or NULL if not found.
- */
 client_file_t *client_find_file(arraylist_t *cfiles, int client_fd, unsigned *out_index) {
     unsigned len = al_length(cfiles);
 
@@ -328,23 +245,6 @@ client_file_t *client_find_file(arraylist_t *cfiles, int client_fd, unsigned *ou
     return NULL;
 }
 
-/**
- * @brief Opens a file for a client and records it in the client's fd table.
- *
- * Verifies that `client_fd` is not already in use by this client, acquires the
- * file globally and on disk via global_try_open(), and appends a new
- * `client_file_t` entry to `cfiles`. Rolls back the OS descriptor and global
- * lock entry if memory allocation or arraylist append fails.
- *
- * @param[in,out] cfiles    Pointer to the client's `arraylist_t` of open files.
- * @param[in,out] table     Pointer to the shared global file table.
- * @param[in]     dir_fd    Open file descriptor for the server's target directory.
- * @param[in]     client_fd Client-chosen file descriptor number for this open handle.
- * @param[in]     filename  Null-terminated name of the file to open.
- * @param[in]     mode      Open mode (`'R'` for reading or `'W'` for writing).
- * @param[out]    out_err   Output pointer receiving a protocol error code on failure.
- * @return 0 on success, or -1 if `client_fd` is already open, locking fails, or an error occurs.
- */
 int client_open_file(arraylist_t *cfiles, global_file_table_t *table, int dir_fd, int client_fd, const char *filename, char mode, int *out_err) {
     if (client_find_file(cfiles, client_fd, NULL) != NULL) {
         *out_err = 1;
@@ -385,19 +285,6 @@ int client_open_file(arraylist_t *cfiles, global_file_table_t *table, int dir_fd
     return 0;
 }
 
-/**
- * @brief Closes a single open file descriptor for a client.
- *
- * Searches `cfiles` for `client_fd`; if present, closes its OS file descriptor,
- * releases its reference in `table` via global_close(), removes it from `cfiles`,
- * and frees the `client_file_t` and its filename string.
- *
- * @param[in,out] cfiles    Pointer to the client's `arraylist_t` of open files.
- * @param[in,out] table     Pointer to the shared global file table.
- * @param[in]     client_fd Client-chosen file descriptor number to close.
- * @param[out]    out_err   Output pointer set to `12` ("File is not open") if not found.
- * @return 0 on success, or -1 if `client_fd` is not currently open for this client.
- */
 int client_close_file(arraylist_t *cfiles, global_file_table_t *table, int client_fd, int *out_err) {
     unsigned index = 0;
     client_file_t *cf = client_find_file(cfiles, client_fd, &index);
@@ -416,17 +303,6 @@ int client_close_file(arraylist_t *cfiles, global_file_table_t *table, int clien
     return 0;
 }
 
-/**
- * @brief Closes and frees all remaining open files for a disconnecting client.
- *
- * Pops every `client_file_t` left in `cfiles`, closes its OS file descriptor,
- * releases its lock in `table` via global_close(), frees its memory, and
- * destroys `cfiles` so no file locks or memory leak on abrupt disconnects.
- *
- * @param[in,out] cfiles Pointer to the client's `arraylist_t` of open files.
- * @param[in,out] table  Pointer to the shared global file table.
- * @return None.
- */
 void client_cleanup_all(arraylist_t *cfiles, global_file_table_t *table) {
     while (al_length(cfiles) > 0) {
 
@@ -440,15 +316,6 @@ void client_cleanup_all(arraylist_t *cfiles, global_file_table_t *table) {
     al_destroy(cfiles);
 }
 
-/**
- * @brief Frees a dynamically allocated network_request and its owned buffers.
- *
- * Releases `req->filename`, `req->bytes`, and the `network_request` struct
- * itself. Safely returns without doing anything if `req` is NULL.
- *
- * @param[in] req Pointer to the network_request to free (may be NULL).
- * @return None.
- */
 void free_request(network_request *req) {
     if (!req) return;
     free(req->filename);
@@ -456,19 +323,6 @@ void free_request(network_request *req) {
     free(req);
 }
 
-/**
- * @brief Parses and validates an ASCII non-negative decimal integer in a slice.
- *
- * Scans characters in the half-open range `[start, end)`, ensuring the slice is
- * non-empty, contains only ASCII digits (`'0'`–`'9'`, leading zeros allowed),
- * and does not overflow `INT_MAX`. On success, stores the parsed integer in
- * `*fileD`. Does not modify `*fileD` on failure.
- *
- * @param[in]  start Pointer to the first character of the numeric field.
- * @param[in]  end   Pointer one past the last character of the numeric field.
- * @param[out] fileD Output pointer receiving the parsed non-negative integer.
- * @return 1 if the slice represents a valid non-negative `int`, or 0 otherwise.
- */
 int check_legal_fd (const char *start, const char *end, int *fileD){
 
     if(start == NULL || end == NULL || start >= end){
@@ -495,27 +349,6 @@ int check_legal_fd (const char *start, const char *end, int *fileD){
     return 1;
 }
 
-/**
- * @brief Parses a single protocol command from a client input buffer.
- *
- * Inspects `buf` (of length `buf_len`) for one complete `|`-delimited protocol
- * message (`LI`, `CL`, `RE`, `OP`, or `WR`). If the buffer does not yet hold
- * a complete message (e.g., missing a terminating `|` or incomplete `WR` payload),
- * returns NULL without setting `*bytes_consumed` so the caller can read more
- * bytes. If a complete message is present—even if its fields or command code
- * are invalid—allocates and returns a `network_request` (with `type` set to
- * `CMD_INVALID` and `error_code = 1` on syntax errors) and writes the number
- * of bytes to advance past the message into `*bytes_consumed`. Note that `WR`
- * payloads may contain arbitrary bytes (including `|` and `\0`), so parsing
- * reads `payloadLen` raw bytes before checking for the trailing `|`.
- *
- * @param[in]  buf            Pointer to the raw byte buffer read from the client socket.
- * @param[in]  buf_len        Number of valid bytes currently available in `buf`.
- * @param[out] bytes_consumed Output pointer set to the byte length of the consumed message
- *                            when a non-NULL `network_request` is returned.
- * @return Heap-allocated `network_request` (caller must free with free_request()),
- *         or NULL if the message is incomplete or memory allocation fails.
- */
 network_request *parse_one_command(const char *buf, size_t buf_len, size_t *bytes_consumed) {
     if (buf_len < 3) return NULL;
 
@@ -713,19 +546,6 @@ network_request *parse_one_command(const char *buf, size_t buf_len, size_t *byte
     return req;
 }
 
-/**
- * @brief Reliably transmits all requested bytes over a socket descriptor.
- *
- * Loops over `write()` until all `len` bytes from `buf` have been sent,
- * automatically retrying if interrupted by a signal (`EINTR`). Aborts
- * immediately if `write()` returns 0 or encounters a non-recoverable socket
- * error (such as `EPIPE` or `ECONNRESET`).
- *
- * @param[in] sock Connected socket file descriptor to write to.
- * @param[in] buf  Pointer to the buffer containing the bytes to send.
- * @param[in] len  Total number of bytes to transmit from `buf`.
- * @return 0 if all `len` bytes were written, or -1 on socket write failure.
- */
 static int send_all_bytes(int socket, const void *buf, size_t len){
     const char *p = (const char *)buf;
     size_t sent = 0;
@@ -746,30 +566,10 @@ static int send_all_bytes(int socket, const void *buf, size_t len){
     return 0;
 }
 
-/**
- * @brief Sends a protocol success acknowledgment (`OK|`) to the client.
- *
- * Transmits the fixed 3-byte `OK|` frame with no trailing newline via
- * `send_all_bytes`.
- *
- * @param[in] sock Connected client socket descriptor.
- * @return 0 on successful transmission, or -1 if writing to `sock` fails.
- */
 static int send_ok(int socket){
     return send_all_bytes(socket, "OK|", 3);
 }
 
-/**
- * @brief Sends a formatted two-digit protocol error response (`ER|<code>|`) to the client.
- *
- * Formats `code` as a zero-padded two-digit integer (`%02d`) inside the `ER|xx|`
- * wire frame (e.g., `ER|01|`, `ER|11|`, `ER|14|`) with no trailing newline and
- * transmits it via `send_all_bytes`.
- *
- * @param[in] sock Connected client socket descriptor.
- * @param[in] code Numeric protocol error code to send (e.g., 1, 11, 12, 13, 14).
- * @return 0 on successful transmission, or -1 if writing to `sock` fails.
- */
 static int send_error(int socket, int errorCode){
     char message[16];
     int len = snprintf(message, sizeof(message), "ER|%02d|", errorCode);
@@ -779,18 +579,6 @@ static int send_error(int socket, int errorCode){
     return send_all_bytes(socket, message, (size_t)len);
 }
 
-/**
- * @brief Sends a binary-safe protocol text payload (`TX|<len>|<body>|`) to the client.
- *
- * Formats and writes the `TX|<len>|` header, streams `len` raw bytes from `body`
- * (preserving embedded null bytes and pipe characters), and appends the closing `|`
- * delimiter with no trailing newline.
- *
- * @param[in] sock Connected client socket descriptor.
- * @param[in] body Pointer to the payload bytes to transmit (may be `NULL` if `len` is 0).
- * @param[in] len  Exact byte length of `body` to include in the frame header and payload.
- * @return 0 on successful transmission, or -1 if formatting or writing to `sock` fails.
- */
 static int send_text(int socket, const char *body, size_t bodyLen){
     char header[64];
     int headerLen = snprintf(header, sizeof(header), "TX|%zu|", bodyLen);
@@ -809,25 +597,6 @@ static int send_text(int socket, const char *body, size_t bodyLen){
     return send_all_bytes(socket, "|", 1);
 }
 
-/**
- * @brief Executes a single parsed protocol command and sends the response to the client.
- *
- * Dispatches `req` according to `req->type` (`CMD_OP`, `CMD_CL`, `CMD_RE`, `CMD_WR`,
- * `CMD_LI`, or `CMD_INVALID`), updating the client's open-file list (`clientFiles`)
- * and the shared global file lock table (`table`) as needed, and writes the
- * formatted protocol reply (`OK|`, `TX|<len>|<body>|`, or `ER|<code>|`) to
- * `clientSocket`. Protocol-level errors (such as missing files, closed descriptors,
- * mode mismatches, or lock conflicts) are transmitted as `ER|<code>|` responses
- * rather than returning a failure status.
- *
- * @param[in]     clientSocket Connected client socket descriptor to write the response to.
- * @param[in]     req          Pointer to the parsed `network_request` to execute.
- * @param[in,out] clientFiles  Pointer to the client's `arraylist_t` of open `client_file_t *` entries.
- * @param[in,out] table        Pointer to the shared mutex-protected global file table.
- * @param[in]     dirFd        Open file descriptor for the server's root target directory.
- * @return 0 on successful transmission of the protocol response (including `ER|<code>|`),
- *         or -1 if writing to `clientSocket` fails (indicating client disconnect).
- */
 static int execute_command(int clientSocket, network_request *req, arraylist_t *clientFiles, global_file_table_t *table, int dirFd){
     switch(req->type){
 
@@ -980,22 +749,6 @@ static int execute_command(int clientSocket, network_request *req, arraylist_t *
     return send_error(clientSocket, 0);
 }
 
-/**
- * @brief Thread worker routine that handles a single connected client session.
- *
- * Unpacks and frees the heap-allocated `client_arguments_t` context, initializes the
- * client's per-session open-file list (`clientFiles`) and dynamic receive buffer, and
- * reads incoming bytes from `client_socket` in a loop. Complete protocol frames are
- * extracted via `parse_one_command` and dispatched to `execute_command`. If the client
- * disconnects with trailing unparsed bytes, sends `ER|01|`. Upon exit (normal EOF,
- * socket error, or memory allocation failure), closes all open files and releases all
- * global locks held by this client via `client_cleanup_all`, frees the receive buffer,
- * and closes `client_socket`.
- *
- * @param[in] arg Pointer to a heap-allocated `client_arguments_t` structure containing
- *                `client_socket`, `table`, and `dir_fd` (ownership transferred to this thread).
- * @return Always returns `NULL` upon thread termination.
- */
 static void *client_thread(void *arg){
     client_arguments_t *clientArgs = (client_arguments_t *) arg;
     int clientSocket = clientArgs->client_socket;

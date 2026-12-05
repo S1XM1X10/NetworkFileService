@@ -11,19 +11,6 @@
 
 #define BUFLEN 256
 
-/**
- * @brief Entry point for an interactive full-duplex TCP client using poll().
- *
- * Connects to the target host and service via connect_inet(), then uses poll()
- * to multiplex between standard input and the TCP socket. Data read from stdin
- * has any single trailing newline stripped before being written to the socket;
- * data received from the socket is printed in "|...|" delimiters. Exits if
- * arguments are missing, connection fails, or either stream closes/errors.
- *
- * @param[in] argc Number of command-line arguments (expects 3).
- * @param[in] argv Array of argument strings: argv[1] is host, argv[2] is service/port.
- * @return EXIT_SUCCESS when the poll loop terminates and the socket is closed.
- */
 int main(int argc, char **argv)
 {
     int sock, bytes, sent;

@@ -17,30 +17,12 @@
 
 volatile sig_atomic_t active = 1;
 
-/**
- * @brief Signal handler that requests graceful server shutdown.
- *
- * Sets the global volatile sig_atomic_t flag `active` to 0 so the accept
- * loop and active worker threads terminate on SIGINT or SIGTERM.
- *
- * @param[in] signum Signal number delivered to the process (unused).
- * @return None.
- */
 void
 handler (int signum)
 {
     active = 0;
 }
 
-/**
- * @brief Installs signal handlers for SIGINT and SIGTERM.
- *
- * Registers handler() via sigaction() with sa_flags = 0 (no SA_RESTART) so
- * blocking calls like accept() wake up on shutdown signals, while masking
- * SIGINT and SIGTERM during handler execution.
- *
- * @return None.
- */
 void 
 install_handlers ()
 {
@@ -66,18 +48,6 @@ struct arg {
 #define BUFSIZE 256
 #define HOSTSIZE 100
 #define PORTSIZE 10
-/**
- * @brief Thread worker function that case-swaps and echoes client data.
- *
- * Unpacks the heap-allocated `struct arg`, resolves the client's numeric host
- * and port, and loops reading up to BUFSIZE bytes from arg->sock. For each
- * chunk, swaps uppercase/lowercase ASCII letters, sleeps 1 second (to simulate
- * slow work and highlight concurrency), and writes the result back to the
- * socket. Closes arg->sock and frees arg_ on exit.
- *
- * @param[in] arg_ Pointer to a heap-allocated `struct arg` holding the client socket and address.
- * @return Always returns NULL.
- */
 void *
 worker (void *arg_)
 {
@@ -126,18 +96,6 @@ worker (void *arg_)
     return NULL;
 }
 
-/**
- * @brief Entry point for a multithreaded case-swapping TCP echo server.
- *
- * Installs signal handlers, opens a listening socket on argv[1] (or "15000"
- * by default), and accepts incoming connections. For each accepted client,
- * allocates a `struct arg`, spawns a pthread running worker(), and detaches
- * the thread with pthread_detach() so its resources are reclaimed automatically.
- *
- * @param[in] argc Number of command-line arguments.
- * @param[in] argv Array of argument strings; optional argv[1] specifies port/service.
- * @return EXIT_SUCCESS after shutdown signal is received and listener is closed.
- */
 int
 main (int argc, char **argv)
 {

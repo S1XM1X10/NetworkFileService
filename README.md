@@ -32,8 +32,45 @@ Main - start by ensuring argc is a valid number; we ignore SIGPIPE signals so if
 
 Error code notes: In addition to the standard error codes (00, 01, 10-14), OP with an already-in-use client fd returns ER|01|, and RE or WR on a descriptor opened in the wrong mode returns ER|12|.
 
+
+
 TESTING STRATEGY:
 
 We would run ./nfsd 15000 testdir in one terminal session, and then in another, run ./sendrecv localhost 15000
 
-We would then run a bunch of commands, testing all of the commands we were required to add, making sure to test adding, deleting, and truncating to files, as well as trying the error cases. We also testing opening multiple terminal sessions and connecting them to the nfsd. With that, we testing multiple readers, trying and failing to do multiple writes, and having the writer block everything, including readers. 
+We would then run a bunch of commands, testing all of the commands we were required to add, making sure to test adding, deleting, and truncating to files, as well as trying the error cases. We also testing opening multiple terminal sessions and connecting them to the nfsd. With that, we testing multiple readers, trying and failing to do multiple writes, and having the writer block everything, including readers.
+
+
+examples:
+
+run LI| on empty dir, expect TX|0||
+
+run OP|W|1|foo|, expect OK|
+
+run WR|1|6|hello!| then CL|1|, expect OK| then OK|
+
+run OP|R|2|foo| then RE|2|4|, expect OK| then TX|4|hell|
+
+run RE|2|10| then RE|2|10| at EOF then CL|2|, expect TX|2|o!| then TX|0|| then OK|
+
+reopen foo with OP|W|1|foo|, run WR|1|2|hi|, close and read back, expect TX|2|hi| (confirms truncation)
+
+on one client, run OP|W|1|a| and OP|R|2|foo|, interleave WR/RE, then run LI|, expect w a and r foo
+
+with 2 clients, both run OP|R|1|foo|, expect OK| on both and independent reads
+
+while a reader holds foo, run OP|W|1|foo| from another client, expect ER|13|
+
+after readers close, run OP|W|1|foo| from client 3, expect OK|, then run OP|R|1|foo| and OP|W|2|foo| from client 1, expect ER|14| on both
+
+have client 1 run OP|W|1|foo| and exit (Ctrl-C) without CL|1|, then from client 2 run LI| and OP|W|1|foo|, expect - foo and OK|
+
+send pipelined OP|W|1|p|WR|1|3|abc|CL|1| in one line, expect OK|OK|OK|
+
+run OP|R|1|missing|, expect ER|11| (and missing not listed in LI|)
+
+run CL|99| or RE|99|5|, expect ER|12|
+
+run WR on an R fd or RE on a W fd, expect ER|12|
+
+run BAD| or OP|X|1|a| then LI|, expect ER|01| and connection still works for LI|

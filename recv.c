@@ -15,30 +15,12 @@
 
 volatile sig_atomic_t active = 1;
 
-/**
- * @brief Signal handler that requests graceful server shutdown.
- *
- * Sets the global volatile sig_atomic_t flag `active` to 0 so the accept
- * and read loops exit cleanly after receiving SIGINT or SIGTERM.
- *
- * @param[in] signum Signal number delivered to the process (unused).
- * @return None.
- */
 void
 handler (int signum)
 {
     active = 0;
 }
 
-/**
- * @brief Installs signal handlers for SIGINT and SIGTERM.
- *
- * Configures sigaction() without SA_RESTART (sa_flags = 0) so blocking
- * system calls like accept() or read() are interrupted when a termination
- * signal arrives, and masks both SIGINT and SIGTERM during handler execution.
- *
- * @return None.
- */
 void 
 install_handlers ()
 {
@@ -57,19 +39,6 @@ install_handlers ()
 #define BUFSIZE 256
 #define HOSTSIZE 100
 #define PORTSIZE 10
-/**
- * @brief Reads and logs all incoming bytes from a single client socket.
- *
- * Resolves the client's numeric host and port via getnameinfo(), then loops
- * reading chunks of up to BUFSIZE bytes from the socket while `active` is
- * non-zero, printing each chunk to stdout. Closes the client socket before
- * returning on EOF, read error, or shutdown.
- *
- * @param[in] sock    Connected client socket file descriptor (closed on return).
- * @param[in] rem     Pointer to the remote client's socket address structure.
- * @param[in] rem_len Size in bytes of the address structure pointed to by rem.
- * @return None.
- */
 void 
 read_data (int sock, struct sockaddr *rem, socklen_t rem_len)
 {
@@ -101,18 +70,6 @@ read_data (int sock, struct sockaddr *rem, socklen_t rem_len)
     close (sock);
 }
 
-/**
- * @brief Entry point for a sequential (single-client-at-a-time) TCP receiver.
- *
- * Installs signal handlers, opens a listening socket on argv[1] (or port
- * "15000" by default), and accepts incoming connections one at a time,
- * handling each client to completion in read_data() before accepting the next.
- * Exits with EXIT_FAILURE if opening the listener fails.
- *
- * @param[in] argc Number of command-line arguments.
- * @param[in] argv Array of argument strings; optional argv[1] specifies port/service.
- * @return EXIT_SUCCESS after shutdown signal is received and listener is closed.
- */
 int
 main (int argc, char **argv)
 {
